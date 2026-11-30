@@ -141,6 +141,21 @@ function fmtDate(val: string | null | undefined) {
   try { return format(new Date(val), "dd/MM/yyyy", { locale: ptBR }); } catch { return "—"; }
 }
 
+const SEM_CIA = "SEM COMPANHIA";
+const SERVICO_CIA = "SERVIÇO 7º BIS";
+function isCautelado(e: any, cautelaMap: Record<string, any>): boolean {
+  return e.situacao === "em_cautela" || e.situacao === "cautela_servico" || (!!cautelaMap[e.id] && e.situacao !== "disponivel" && e.situacao !== "pef_def");
+}
+function ciaDe(e: any, cautelaMap: Record<string, any>): string {
+  const ci = cautelaMap[e.id];
+  if (ci?.companhia) return ci.companhia;
+  if (e.situacao === "cautela_servico") return SERVICO_CIA;
+  return SEM_CIA;
+}
+function somaCia(alvo: Record<string, number>, fonte: Record<string, number>) {
+  for (const [k, v] of Object.entries(fonte)) alvo[k] = (alvo[k] ?? 0) + v;
+}
+
 // ── Tipos ────────────────────────────────────────────────────────────────────
 interface ModelData {
   catId:   string;
@@ -149,6 +164,9 @@ interface ModelData {
   pelotao: number;
   fora:    number;
   baixado: number;
+  pef:       number;
+  cautelado: number;
+  porCia:    Record<string, number>;
   equips:  any[];
 }
 
@@ -160,6 +178,9 @@ interface GrupoData {
   pelotao: number;
   fora:    number;
   baixado: number;
+  pef:       number;
+  cautelado: number;
+  porCia:    Record<string, number>;
   models:  ModelData[];
 }
 
@@ -269,6 +290,14 @@ function ProntoReservaPage() {
     },
   });
 
+  const { data: companhiasLista = [] } = useQuery({
+    queryKey: ["companhias"],
+    queryFn: async () => {
+      const { data } = await supabase.from("companhias").select("id, nome").order("nome");
+      return data ?? [];
+    },
+  });
+
   // ── Histórico de prontos do banco de dados ───────────────────────────────
   const {
     data: historicoDB = [],
@@ -358,16 +387,24 @@ function ProntoReservaPage() {
         const pelotao = equips.filter((e: any) => classifySit(e.situacao) === "pelotao").length;
         const fora    = equips.filter((e: any) => classifySit(e.situacao) === "fora").length;
         const baixado = equips.filter((e: any) => classifySit(e.situacao) === "baixado").length;
-        return { catId, nome: catNome, total, pelotao, fora, baixado, equips };
+        const pef     = equips.filter((e: any) => e.situacao === "pef_def").length;
+        const caut    = equips.filter((e: any) => isCautelado(e, cautelaMap));
+        const porCia: Record<string, number> = {};
+        for (const e of caut) { const c = ciaDe(e, cautelaMap); porCia[c] = (porCia[c] ?? 0) + 1; }
+        return { catId, nome: catNome, total, pelotao, fora, baixado, pef, cautelado: caut.length, porCia, equips };
       }).sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
 
       const total   = models.reduce((s, m) => s + m.total, 0);
       const pelotao = models.reduce((s, m) => s + m.pelotao, 0);
       const fora    = models.reduce((s, m) => s + m.fora, 0);
       const baixado = models.reduce((s, m) => s + m.baixado, 0);
-      return { key, label, icon, total, pelotao, fora, baixado, models };
+      const pef       = models.reduce((s, m) => s + m.pef, 0);
+      const cautelado = models.reduce((s, m) => s + m.cautelado, 0);
+      const porCia: Record<string, number> = {};
+      models.forEach(m => somaCia(porCia, m.porCia));
+      return { key, label, icon, total, pelotao, fora, baixado, pef, cautelado, porCia, models };
     });
-  }, [equipamentos]);
+  }, [equipamentos, cautelaMap]);
 
   // ── Resumo total ──────────────────────────────────────────────────────────
   const resumo = useMemo(() => ({
@@ -375,7 +412,18 @@ function ProntoReservaPage() {
     pelotao: gruposData.reduce((s, g) => s + g.pelotao, 0),
     fora:    gruposData.reduce((s, g) => s + g.fora, 0),
     baixado: gruposData.reduce((s, g) => s + g.baixado, 0),
+    pef:       gruposData.reduce((s, g) => s + g.pef, 0),
+    cautelado: gruposData.reduce((s, g) => s + g.cautelado, 0),
+    porCia: gruposData.reduce((acc, g) => { somaCia(acc, g.porCia); return acc; }, {} as Record<string, number>),
   }), [gruposData]);
+
+  // Colunas de companhia: todas as cadastradas + extras encontradas nas cautelas
+  const colunasCia = useMemo(() => {
+    const nomes = new Set<string>(companhiasLista.map((c: any) => c.nome as string));
+    Object.keys(resumo.porCia).forEach(n => nomes.add(n));
+    const ordem = (n: string) => (n === SERVICO_CIA ? 2 : n === SEM_CIA ? 3 : 0);
+    return [...nomes].sort((a, b) => ordem(a) - ordem(b) || a.localeCompare(b, "pt-BR", { numeric: true }));
+  }, [companhiasLista, resumo.porCia]);
 
   // ── Divergência: total ≠ pelotao + fora + baixado (sempre falsa aqui) ────
   // (toda situacao entra em uma das 3 colunas, então não há divergência lógica)
@@ -397,7 +445,7 @@ function ProntoReservaPage() {
 
   // ── Abrir modal FORA ─────────────────────────────────────────────────────
   function abrirFora(model: ModelData) {
-    const items = model.equips.filter((e: any) => classifySit(e.situacao) === "fora");
+    const items = model.equips.filter((e: any) => isCautelado(e, cautelaMap));
     setForaModal({ modelo: model.nome, items });
   }
 
@@ -518,305 +566,120 @@ function ProntoReservaPage() {
   // ── Gerar PDF ────────────────────────────────────────────────────────────
   async function gerarPDF() {
     const now = new Date();
-    const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+    const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
     const pw = doc.internal.pageSize.getWidth();
     const ph = doc.internal.pageSize.getHeight();
-    const margin = 12;
-    let y = margin;
-
+    const margin = 8;
     const VERDE_ESCURO: [number, number, number] = [22, 78, 43];
-    const CINZA: [number, number, number] = [80, 80, 80];
+    const FOOTER_H = 20;
+    let y = margin + 2;
 
-    // Reserva fixa para que tabelas e textos nunca alcancem as assinaturas.
-    const FOOTER_H = 40;
-    const tableMargin = { left: margin, right: margin, bottom: margin + FOOTER_H };
-
-    function addPageIfNeeded(space: number) {
-      if (y + space > ph - margin - FOOTER_H) {
-        doc.addPage();
-        y = margin;
-        addCabecalhoPag();
-      }
-    }
-
-    function addCabecalhoPag() {
-      doc.setFontSize(7);
-      doc.setTextColor(120, 120, 120);
-      doc.text("PRONTO DA RESERVA DE MATERIAL — Pel Com / 7º BIS", margin, 8);
-      doc.text(`Pág. ${(doc as any).internal.getNumberOfPages()}`, pw - margin, 8, { align: "right" });
-      doc.setDrawColor(200, 200, 200);
-      doc.line(margin, 10, pw - margin, 10);
-      if (y < 14) y = 14;
-    }
-
-    // Cabeçalho principal (somente p.1)
-    doc.setFontSize(9);
-    doc.setTextColor(...CINZA);
-    doc.text(`OF DE DIA: ${ofDeDia || "______________________________"}      DATA: ${format(now, "dd/MM/yyyy")}`, margin, y);
-    y += 5;
-    doc.text(`SCMT: ${scmt || "______________________________"}         HORA: ${format(now, "HH:mm")}`, margin, y);
-    y += 5;
-    doc.text(`CMT PEL COM: ${cmtPelCom || "______________________________"}`, margin, y);
-    y += 8;
-
-    doc.setFontSize(10);
+    // Cabeçalho compacto
     doc.setFont(undefined as any, "bold");
+    doc.setFontSize(9);
     doc.setTextColor(...VERDE_ESCURO);
-    doc.text("COMANDO DE FRONTEIRA RORAIMA / 7º BATALHÃO DE INFANTARIA DE SELVA", pw / 2, y, { align: "center" });
-    y += 5;
-    doc.text('"BATALHÃO FORTE SÃO JOAQUIM"', pw / 2, y, { align: "center" });
+    doc.text("COMANDO DE FRONTEIRA RORAIMA / 7º BIS — PELOTÃO DE COMUNICAÇÕES", pw / 2, y, { align: "center" });
     y += 5;
     doc.setFontSize(12);
-    doc.text("SITUAÇÃO DO PELOTÃO DE COMUNICAÇÕES", pw / 2, y, { align: "center" });
-    y += 3;
-    doc.setDrawColor(...VERDE_ESCURO);
-    doc.setLineWidth(0.6);
-    doc.line(margin, y, pw - margin, y);
-    y += 5;
+    doc.text("PRONTO DA RESERVA DE MATERIAL", pw / 2, y, { align: "center" });
     doc.setFont(undefined as any, "normal");
+    doc.setFontSize(7.5);
+    doc.setTextColor(60, 60, 60);
+    y += 5;
+    doc.text(`OF DE DIA: ${ofDeDia || "________________"}    SCMT: ${scmt || "________________"}    CMT PEL COM: ${cmtPelCom || "________________"}`, margin, y);
+    doc.text(`DATA: ${format(now, "dd/MM/yyyy")}  HORA: ${format(now, "HH:mm")}`, pw - margin, y, { align: "right" });
+    y += 4;
+    doc.setFont(undefined as any, "bold");
+    doc.text(
+      `NO PELOTÃO: ${resumo.pelotao}     PEF/DEF: ${resumo.pef}     CAUTELADO: ${resumo.cautelado}     TOTAL: ${resumo.pelotao + resumo.pef + resumo.cautelado}`,
+      margin, y,
+    );
+    doc.setFont(undefined as any, "normal");
+    y += 2;
 
-    // Resumo geral
-    doc.setFontSize(8);
-    doc.setTextColor(30, 30, 30);
-    const resumoRow = [
-      ["TOTAL DA CARGA", String(resumo.total)],
-      ["NO PELOTÃO",     String(resumo.pelotao)],
-      ["FORA",           String(resumo.fora)],
-      ["BAIXADOS/EXTR.", String(resumo.baixado)],
-    ];
-    autoTable(doc, {
-      startY: y,
-      head: [["SITUAÇÃO", "QTD"]],
-      body: resumoRow,
-      theme: "grid",
-      margin: tableMargin,
-      columnStyles: { 0: { cellWidth: 50 }, 1: { cellWidth: 20, halign: "center" } },
-      headStyles: { fillColor: VERDE_ESCURO, fontSize: 8, fontStyle: "bold" },
-      bodyStyles: { fontSize: 8 },
-      tableWidth: 75,
-    });
-    y = (doc as any).lastAutoTable.finalY + 6;
-
-    // Por grupo
-    for (const grupo of gruposData) {
-      if (grupo.total === 0) continue;
-
-      addPageIfNeeded(30);
-      doc.setFontSize(10);
-      doc.setFont(undefined as any, "bold");
-      doc.setTextColor(...VERDE_ESCURO);
-      doc.text(grupo.label, margin, y);
-      y += 1;
-      doc.setDrawColor(...VERDE_ESCURO);
-      doc.setLineWidth(0.4);
-      doc.line(margin, y, pw - margin, y);
-      y += 4;
-      doc.setFont(undefined as any, "normal");
-      doc.setTextColor(30, 30, 30);
-
-      // Tabela resumo do grupo
-      autoTable(doc, {
-        startY: y,
-        head: [["MATERIAL", "EXISTENTES", "NO PELOTÃO", "FORA", "BAIXADOS/EXTRAVIADOS"]],
-        body: grupo.models.filter(m => m.total > 0).map(m => [
-          m.nome,
-          String(m.total),
-          String(m.pelotao),
-          String(m.fora),
-          String(m.baixado),
-        ]),
-        theme: "grid",
-        margin: tableMargin,
-        headStyles: { fillColor: [40, 60, 40], fontSize: 8, fontStyle: "bold" },
-        bodyStyles: { fontSize: 8 },
-        columnStyles: {
-          0: { cellWidth: "auto" },
-          1: { cellWidth: 22, halign: "center" },
-          2: { cellWidth: 26, halign: "center" },
-          3: { cellWidth: 18, halign: "center" },
-          4: { cellWidth: 36, halign: "center" },
-        },
-      });
-      y = (doc as any).lastAutoTable.finalY + 5;
-
-      // Cautelas do grupo
-      const cautelasGrupo: any[] = [];
-      for (const model of grupo.models) {
-        for (const e of model.equips) {
-          if (classifySit(e.situacao) !== "fora") continue;
-          const ci = cautelaMap[e.id];
-          const isServico = e.situacao === "cautela_servico";
-          cautelasGrupo.push({
-            material:   model.nome,
-            patrimonio: e.patrimonio ?? e.numero_serie ?? "—",
-            situacao:   sitLabelFora(e.situacao),
-            quem:       isServico
-                          ? "7º BIS — Serviço"
-                          : ci
-                          ? `${ci.posto ?? ""} ${ci.militar ?? ""}`.trim()
-                          : (e.localizacao ?? "—"),
-            onde:       isServico
-                          ? "Cmdo Frt Roraima / 7º BIS"
-                          : ci
-                          ? (ci.companhia ?? ci.finalidade ?? "—")
-                          : (e.localizacao ?? "—"),
-            dataSaida:  ci ? fmtDate(ci.dataSaida) : "—",
-            documento:  isServico ? "CAUTELA SERVIÇO 7º BIS" : ci ? `Cautela ${ci.numero}` : "—",
-          });
-        }
+    const cias = colunasCia.filter(c => (resumo.porCia[c] ?? 0) > 0 || !["SEM COMPANHIA", "SERVIÇO 7º BIS"].includes(c));
+    const head = [["MATERIAL", "NO PEL", "PEF/DEF", "CAUTELADO", ...cias.map(c => c.toUpperCase())]];
+    const nCols = 4 + cias.length;
+    const body: any[] = [];
+    const estilos: Record<number, "grupo" | "sub" | "total"> = {};
+    for (const g of gruposData) {
+      const models = g.models.filter(m => m.pelotao + m.pef + m.cautelado > 0);
+      if (models.length === 0) continue;
+      estilos[body.length] = "grupo";
+      body.push([{ content: g.label, colSpan: nCols }]);
+      for (const m of models) {
+        body.push([m.nome, m.pelotao, m.pef, m.cautelado, ...cias.map(c => m.porCia[c] ?? 0)]);
       }
-
-      if (cautelasGrupo.length > 0) {
-        addPageIfNeeded(20);
-        doc.setFontSize(8);
-        doc.setFont(undefined as any, "bold");
-        doc.setTextColor(80, 50, 20);
-        doc.text(`CAUTELA — ${grupo.label.replace("MATERIAL ", "")}`, margin, y);
-        y += 3;
-        doc.setFont(undefined as any, "normal");
-
-        autoTable(doc, {
-          startY: y,
-          head: [["MATERIAL", "PATRIMÔNIO", "SITUAÇÃO", "QUEM", "ONDE", "DATA SAÍDA", "DOCUMENTO"]],
-          body: cautelasGrupo.map(c => [
-            c.material, c.patrimonio, c.situacao, c.quem, c.onde, c.dataSaida, c.documento,
-          ]),
-          theme: "striped",
-          margin: tableMargin,
-          headStyles: { fillColor: [100, 70, 20], fontSize: 7, fontStyle: "bold" },
-          bodyStyles: { fontSize: 7 },
-          columnStyles: {
-            0: { cellWidth: 28 },
-            1: { cellWidth: 26 },
-            2: { cellWidth: 22 },
-            3: { cellWidth: 32 },
-            4: { cellWidth: 22 },
-            5: { cellWidth: 18, halign: "center" },
-            6: { cellWidth: 26 },
-          },
-        });
-        y = (doc as any).lastAutoTable.finalY + 8;
-      }
+      estilos[body.length] = "sub";
+      body.push(["Subtotal", g.pelotao, g.pef, g.cautelado, ...cias.map(c => g.porCia[c] ?? 0)]);
     }
+    estilos[body.length] = "total";
+    body.push(["TOTAL GERAL", resumo.pelotao, resumo.pef, resumo.cautelado, ...cias.map(c => resumo.porCia[c] ?? 0)]);
 
-    // Resumo final das categorias
-    addPageIfNeeded(70);
-    doc.setFontSize(10);
-    doc.setFont(undefined as any, "bold");
-    doc.setTextColor(...VERDE_ESCURO);
-    doc.text("RESUMO DA CONFERÊNCIA", pw / 2, y, { align: "center" });
-    y += 5;
-    doc.setFont(undefined as any, "normal");
+    const ciaW = Math.max(12, Math.min(20, (pw - 2 * margin - 70 - 54) / Math.max(cias.length, 1)));
+    const colStyles: Record<number, any> = {
+      0: { cellWidth: "auto", halign: "left" },
+      1: { cellWidth: 16 }, 2: { cellWidth: 16 }, 3: { cellWidth: 20, fontStyle: "bold" },
+    };
+    cias.forEach((_, i) => { colStyles[4 + i] = { cellWidth: ciaW }; });
 
     autoTable(doc, {
-      startY: y,
-      head: [["CATEGORIA", "EXISTENTES", "NO PELOTÃO", "FORA", "BAIXADOS"]],
-      body: [
-        ...gruposData.map(g => [g.label.replace("MATERIAL ", ""), String(g.total), String(g.pelotao), String(g.fora), String(g.baixado)]),
-        ["TOTAL GERAL", String(resumo.total), String(resumo.pelotao), String(resumo.fora), String(resumo.baixado)],
-      ],
+      startY: y + 1,
+      head,
+      body,
       theme: "grid",
-      margin: tableMargin,
-      headStyles: { fillColor: VERDE_ESCURO, fontSize: 8, fontStyle: "bold" },
-      bodyStyles: { fontSize: 8 },
-      columnStyles: {
-        0: { cellWidth: "auto" },
-        1: { cellWidth: 22, halign: "center" },
-        2: { cellWidth: 26, halign: "center" },
-        3: { cellWidth: 18, halign: "center" },
-        4: { cellWidth: 22, halign: "center" },
-      },
+      margin: { left: margin, right: margin, top: 14, bottom: margin + FOOTER_H },
+      styles: { fontSize: 6.5, cellPadding: 0.9, halign: "center", valign: "middle", lineWidth: 0.1 },
+      headStyles: { fillColor: VERDE_ESCURO, fontSize: 6.5, fontStyle: "bold", halign: "center" },
+      columnStyles: colStyles,
       didParseCell: (data: any) => {
-        if (data.row.index === gruposData.length) {
-          data.cell.styles.fontStyle = "bold";
-          data.cell.styles.fillColor = [220, 230, 220];
+        if (data.section !== "body") return;
+        const t = estilos[data.row.index];
+        if (t === "grupo") { data.cell.styles.fillColor = [210, 225, 210]; data.cell.styles.fontStyle = "bold"; data.cell.styles.halign = "left"; }
+        if (t === "sub") { data.cell.styles.fillColor = [242, 242, 242]; data.cell.styles.fontStyle = "bold"; }
+        if (t === "total") { data.cell.styles.fillColor = [200, 215, 200]; data.cell.styles.fontStyle = "bold"; }
+        if (data.column.index === 3 && !t) data.cell.styles.textColor = [150, 90, 0];
+        if (data.column.index >= 4 && !t && data.cell.raw === 0) data.cell.styles.textColor = [175, 175, 175];
+      },
+      didDrawPage: () => {
+        if ((doc as any).internal.getNumberOfPages() > 1) {
+          doc.setFontSize(6.5);
+          doc.setTextColor(120, 120, 120);
+          doc.text("PRONTO DA RESERVA DE MATERIAL — Pel Com / 7º BIS (continuação)", margin, 9);
         }
       },
     });
-    y = (doc as any).lastAutoTable.finalY + 10;
+    y = (doc as any).lastAutoTable.finalY + 4;
 
-    // Parte final — assinatura e lacres
-    addPageIfNeeded(80);
-    doc.setFontSize(9);
-    doc.setFont(undefined as any, "bold");
-    doc.setTextColor(...VERDE_ESCURO);
-    doc.text("CMT PEL COM", margin, y);
-    y += 10;
-    doc.setFont(undefined as any, "normal");
-    doc.setTextColor(30, 30, 30);
-
-    doc.setDrawColor(0);
-    doc.line(margin, y, margin + 80, y);
-    doc.setFontSize(8);
-    doc.text(cmtPelCom || "Assinatura / Posto / Nome", margin, y + 3);
-    y += 12;
-
-    doc.setFontSize(9);
-    doc.setFont(undefined as any, "bold");
-    doc.text("ASSINATURA RESPONSÁVEL FECHAMENTO SALA RÁDIO", margin, y);
-    y += 8;
-    doc.setFont(undefined as any, "normal");
-    doc.setFontSize(8);
-
-    doc.text("GRAD: _______________________________", margin, y);
-    y += 7;
-    doc.text("NOME DE GUERRA: ___________________________________________", margin, y);
-    y += 12;
-    doc.line(margin, y, margin + 80, y);
+    // Lacres (linha compacta)
+    if (y + 6 > ph - margin - FOOTER_H) { doc.addPage(); y = 14; }
     doc.setFontSize(7);
-    doc.text("Assinatura", margin, y + 3);
-    y += 12;
+    doc.setTextColor(30, 30, 30);
+    doc.text("LACRE PORTA: ____________________    LACRE ARMÁRIOS: ______________________________    RESPONSÁVEL FECHAMENTO SALA RÁDIO (GRAD/NOME): ______________________________", margin, y);
 
-    doc.setFontSize(9);
-    doc.setFont(undefined as any, "bold");
-    doc.text("LACRES", margin, y);
-    y += 7;
-    doc.setFont(undefined as any, "normal");
-    doc.setFontSize(8);
-    doc.text("LACRE PORTA: _________________________", margin, y);
-    y += 7;
-    doc.text("LACRE ARMÁRIOS: ___________________________________________", margin, y);
-
-    // ── Rodapé + assinaturas em TODAS as páginas ──────────────────────────────
+    // Rodapé + assinaturas em todas as páginas
     const totalPgs = (doc as any).internal.getNumberOfPages();
     const ASSINATURAS = ["SCMT", "OF DE DIA", "CMT PEL COM", "TELEFONISTA"];
     const colW = (pw - 2 * margin) / ASSINATURAS.length;
-
     for (let i = 1; i <= totalPgs; i++) {
       doc.setPage(i);
-
-      // Linha divisória acima das assinaturas
-      const divY = ph - margin - 28;
-      doc.setDrawColor(180, 180, 180);
-      doc.setLineWidth(0.3);
-      doc.line(margin, divY, pw - margin, divY);
-
-      // Bloco de assinaturas (4 colunas)
-      doc.setFontSize(7);
-      doc.setTextColor(40, 40, 40);
+      const lineY = ph - margin - 8;
       ASSINATURAS.forEach((label, idx) => {
-        const cx = margin + idx * colW;
-        const lineY = divY + 14;
-        const lineEnd = cx + colW - 4;
-
-        // Linha de assinatura
+        const cx = margin + idx * colW + 6;
         doc.setDrawColor(0);
-        doc.setLineWidth(0.4);
-        doc.line(cx, lineY, lineEnd, lineY);
-
-        // Rótulo da assinatura
+        doc.setLineWidth(0.3);
+        doc.line(cx, lineY, cx + colW - 12, lineY);
         doc.setFontSize(6.5);
+        doc.setTextColor(40, 40, 40);
         doc.setFont(undefined as any, "bold");
-        doc.text(label, cx + (colW - 4) / 2, lineY + 4, { align: "center" });
+        doc.text(label, cx + (colW - 12) / 2, lineY + 3.5, { align: "center" });
         doc.setFont(undefined as any, "normal");
       });
-
-      // Gerado em (rodapé final)
-      doc.setFontSize(6);
+      doc.setFontSize(5.5);
       doc.setTextColor(160, 160, 160);
       doc.text(
         `Gerado em ${format(now, "dd/MM/yyyy 'às' HH:mm", { locale: ptBR })} | SISMAT — Pel Com | Pág. ${i}/${totalPgs}`,
-        pw / 2, ph - margin + 2, { align: "center" }
+        pw / 2, ph - 3, { align: "center" },
       );
     }
 
@@ -832,12 +695,18 @@ function ProntoReservaPage() {
         pelotao: g.pelotao,
         fora: g.fora,
         baixado: g.baixado,
+        pef: g.pef,
+        cautelado: g.cautelado,
+        porCia: g.porCia,
         models: g.models.map(m => ({
           nome: m.nome,
           total: m.total,
           pelotao: m.pelotao,
           fora: m.fora,
           baixado: m.baixado,
+          pef: m.pef,
+          cautelado: m.cautelado,
+          porCia: m.porCia,
         })),
       }));
       await supabase.from("prontos" as any).insert({
@@ -898,13 +767,13 @@ function ProntoReservaPage() {
         </div>
       </div>
 
-      {/* Resumo cards */}
+      {/* Pronto simplificado */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         {[
-          { label: "Total da Carga",        value: resumo.total,   color: "text-foreground",     bg: "bg-muted/30"      },
-          { label: "No Pelotão",             value: resumo.pelotao, color: "text-emerald-700",    bg: "bg-emerald-50"    },
-          { label: "Fora",                   value: resumo.fora,    color: "text-amber-700",      bg: "bg-amber-50"      },
-          { label: "Baixados / Extraviados", value: resumo.baixado, color: "text-red-700",        bg: "bg-red-50"        },
+          { label: "No Pelotão", value: resumo.pelotao, color: "text-emerald-700", bg: "bg-emerald-50" },
+          { label: "PEF / DEF", value: resumo.pef, color: "text-indigo-700", bg: "bg-indigo-50" },
+          { label: "Cautelado", value: resumo.cautelado, color: "text-amber-700", bg: "bg-amber-50" },
+          { label: "Total (Pel + PEF/DEF + Cautela)", value: resumo.pelotao + resumo.pef + resumo.cautelado, color: "text-foreground", bg: "bg-muted/30" },
         ].map(card => (
           <Card key={card.label} className={`${card.bg} border`}>
             <CardContent className="p-4 text-center">
@@ -915,238 +784,84 @@ function ProntoReservaPage() {
         ))}
       </div>
 
-      {/* Filtro de grupo */}
       <div className="flex items-center gap-2">
         <Label className="text-sm shrink-0">Filtrar por categoria:</Label>
         <Select value={filtroGrupo} onValueChange={setFiltroGrupo}>
-          <SelectTrigger className="w-48 h-8 text-sm">
-            <SelectValue />
-          </SelectTrigger>
+          <SelectTrigger className="w-48 h-8 text-sm"><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value="TODOS">Todas as categorias</SelectItem>
-            {GRUPOS.map(g => (
-              <SelectItem key={g.key} value={g.key}>{g.label}</SelectItem>
-            ))}
+            {GRUPOS.map(g => <SelectItem key={g.key} value={g.key}>{g.label}</SelectItem>)}
           </SelectContent>
         </Select>
       </div>
 
-      {/* Resumo por categoria */}
-      <Card>
+      <Card className="overflow-hidden">
         <CardHeader className="pb-2">
           <CardTitle className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
-            Resumo por Categoria
+            Pronto Simplificado — Cautelado por Companhia
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent className="p-0 overflow-x-auto">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Categoria</TableHead>
-                <TableHead className="text-center">Existentes</TableHead>
+                <TableHead className="min-w-[200px]">Material</TableHead>
                 <TableHead className="text-center text-emerald-700">No Pelotão</TableHead>
-                <TableHead className="text-center text-amber-700">Fora</TableHead>
-                <TableHead className="text-center text-red-700">Baixados</TableHead>
+                <TableHead className="text-center text-indigo-700">PEF/DEF</TableHead>
+                <TableHead className="text-center text-amber-700 border-r">Cautelado</TableHead>
+                {colunasCia.map(c => <TableHead key={c} className="text-center text-xs whitespace-nowrap">{c}</TableHead>)}
               </TableRow>
             </TableHeader>
             <TableBody>
-              {gruposData.map(g => (
-                <TableRow
-                  key={g.key}
-                  className="cursor-pointer hover:bg-muted/30"
-                  onClick={() => setFiltroGrupo(g.key)}
-                >
-                  <TableCell className="font-semibold">{g.label}</TableCell>
-                  <TableCell className="text-center font-mono">{g.total}</TableCell>
-                  <TableCell className="text-center font-mono text-emerald-700">{g.pelotao}</TableCell>
-                  <TableCell className="text-center font-mono text-amber-700">{g.fora}</TableCell>
-                  <TableCell className="text-center font-mono text-red-700">{g.baixado}</TableCell>
-                </TableRow>
-              ))}
-              <TableRow className="font-bold bg-muted/20">
+              {gruposFiltrados.map(grupo => {
+                const models = grupo.models.filter(m => m.pelotao + m.pef + m.cautelado > 0);
+                if (models.length === 0) return null;
+                return [
+                  <TableRow key={grupo.key + "-h"} className="bg-muted/40 hover:bg-muted/40">
+                    <TableCell colSpan={4 + colunasCia.length} className="font-bold text-xs uppercase tracking-wide">
+                      <grupo.icon className="h-3.5 w-3.5 inline mr-1" />{grupo.label}
+                    </TableCell>
+                  </TableRow>,
+                  ...models.map(m => (
+                    <TableRow key={grupo.key + m.catId}>
+                      <TableCell className="text-sm">{m.nome}</TableCell>
+                      <TableCell className="text-center font-mono text-emerald-700">{m.pelotao}</TableCell>
+                      <TableCell className="text-center font-mono text-indigo-700">{m.pef}</TableCell>
+                      <TableCell className="text-center border-r">
+                        {m.cautelado > 0 ? (
+                          <Button type="button" variant="link" className="h-auto p-0 font-mono text-amber-700 underline"
+                            onClick={() => abrirFora(m)} aria-label={`Ver ${m.cautelado} materiais cautelados de ${m.nome}`}>
+                            {m.cautelado}
+                          </Button>
+                        ) : <span className="font-mono text-muted-foreground">0</span>}
+                      </TableCell>
+                      {colunasCia.map(c => (
+                        <TableCell key={c} className={`text-center font-mono text-xs ${m.porCia[c] ? "font-semibold" : "text-muted-foreground"}`}>
+                          {m.porCia[c] ?? 0}
+                        </TableCell>
+                      ))}
+                    </TableRow>
+                  )),
+                  <TableRow key={grupo.key + "-t"} className="bg-muted/15 font-semibold">
+                    <TableCell className="text-xs">Subtotal</TableCell>
+                    <TableCell className="text-center font-mono text-emerald-700">{grupo.pelotao}</TableCell>
+                    <TableCell className="text-center font-mono text-indigo-700">{grupo.pef}</TableCell>
+                    <TableCell className="text-center font-mono text-amber-700 border-r">{grupo.cautelado}</TableCell>
+                    {colunasCia.map(c => <TableCell key={c} className="text-center font-mono text-xs">{grupo.porCia[c] ?? 0}</TableCell>)}
+                  </TableRow>,
+                ];
+              })}
+              <TableRow className="font-bold bg-muted/30">
                 <TableCell>TOTAL GERAL</TableCell>
-                <TableCell className="text-center font-mono">{resumo.total}</TableCell>
                 <TableCell className="text-center font-mono text-emerald-700">{resumo.pelotao}</TableCell>
-                <TableCell className="text-center font-mono text-amber-700">{resumo.fora}</TableCell>
-                <TableCell className="text-center font-mono text-red-700">{resumo.baixado}</TableCell>
+                <TableCell className="text-center font-mono text-indigo-700">{resumo.pef}</TableCell>
+                <TableCell className="text-center font-mono text-amber-700 border-r">{resumo.cautelado}</TableCell>
+                {colunasCia.map(c => <TableCell key={c} className="text-center font-mono text-xs">{resumo.porCia[c] ?? 0}</TableCell>)}
               </TableRow>
             </TableBody>
           </Table>
         </CardContent>
       </Card>
-
-      {/* Seções por grupo */}
-      {gruposFiltrados.map(grupo => {
-        const modelsComDados = grupo.models.filter(m => m.total > 0);
-        if (modelsComDados.length === 0) return null;
-        const expanded = expandidos[grupo.key] !== false; // expandido por padrão
-
-        return (
-          <Card key={grupo.key} className="overflow-hidden">
-            <CardHeader
-              className="py-3 px-4 bg-muted/20 cursor-pointer flex flex-row items-center justify-between"
-              onClick={() => toggleExpandido(grupo.key)}
-            >
-              <div className="flex items-center gap-2">
-                <grupo.icon className="h-4 w-4 text-muted-foreground" />
-                <CardTitle className="text-sm font-bold uppercase tracking-wide">{grupo.label}</CardTitle>
-                <Badge variant="secondary" className="text-xs">{grupo.total} itens</Badge>
-              </div>
-              <div className="flex items-center gap-4 text-xs text-muted-foreground">
-                <span className="text-emerald-700 font-medium">Pelotão: {grupo.pelotao}</span>
-                <span className="text-amber-700 font-medium">Fora: {grupo.fora}</span>
-                <span className="text-red-700 font-medium">Baixados: {grupo.baixado}</span>
-                {expanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-              </div>
-            </CardHeader>
-
-            {expanded && (
-              <CardContent className="p-0">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Material</TableHead>
-                      <TableHead className="text-center">Existentes</TableHead>
-                      <TableHead className="text-center text-emerald-700">No Pelotão</TableHead>
-                      <TableHead className="text-center text-amber-700">Fora</TableHead>
-                      <TableHead className="text-center text-red-700">Baixados/Extr.</TableHead>
-                      <TableHead className="text-center">Consistência</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {modelsComDados.map(model => {
-                      const soma = model.pelotao + model.fora + model.baixado;
-                      const diverge = soma !== model.total;
-                      return (
-                        <TableRow key={model.catId} className={diverge ? "bg-red-50" : ""}>
-                          <TableCell className="font-medium">{model.nome}</TableCell>
-                          <TableCell className="text-center font-mono">{model.total}</TableCell>
-                          <TableCell className="text-center font-mono text-emerald-700">{model.pelotao}</TableCell>
-                          <TableCell className="text-center">
-                            {model.fora > 0 ? (
-                              <Button
-                                type="button"
-                                variant="link"
-                                className="h-auto p-0 font-mono text-amber-700 underline underline-offset-2 hover:text-amber-900"
-                                onClick={() => abrirFora(model)}
-                                aria-label={`Ver ${model.fora} materiais fora do pelotão de ${model.nome}`}
-                              >
-                                {model.fora}
-                              </Button>
-                            ) : (
-                              <span className="font-mono text-muted-foreground">0</span>
-                            )}
-                          </TableCell>
-                          <TableCell className="text-center">
-                            {model.baixado > 0 ? (
-                              <Button
-                                type="button"
-                                variant="link"
-                                className="h-auto p-0 font-mono text-red-700 underline underline-offset-2 hover:text-red-900"
-                                onClick={() => abrirBaixados(model)}
-                                aria-label={`Ver ${model.baixado} materiais baixados ou extraviados de ${model.nome}`}
-                              >
-                                {model.baixado}
-                              </Button>
-                            ) : (
-                              <span className="font-mono text-muted-foreground">0</span>
-                            )}
-                          </TableCell>
-                          <TableCell className="text-center">
-                            {diverge ? (
-                              <span className="flex items-center justify-center gap-1 text-red-600 text-xs font-semibold">
-                                <AlertTriangle className="h-3.5 w-3.5" />
-                                DIVERGÊNCIA
-                              </span>
-                            ) : (
-                              <CheckCircle2 className="h-4 w-4 text-emerald-600 mx-auto" />
-                            )}
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-
-                {/* Cautelas ativas deste grupo */}
-                {(() => {
-                  const cautelasGrupo = grupo.models.flatMap(model =>
-                    model.equips
-                      .filter((e: any) => classifySit(e.situacao) === "fora")
-                      .map((e: any) => {
-                        const ci = cautelaMap[e.id];
-                        return { model: model.nome, e, ci };
-                      })
-                  );
-                  if (cautelasGrupo.length === 0) return null;
-
-                  return (
-                    <div className="border-t bg-amber-50/40">
-                      <div className="px-4 py-2 text-xs font-semibold uppercase tracking-wide text-amber-800">
-                        <Users className="h-3.5 w-3.5 inline mr-1" />
-                        Cautelas — {grupo.label.replace("MATERIAL ", "")}
-                      </div>
-                      <Table>
-                        <TableHeader>
-                          <TableRow className="bg-amber-50">
-                            <TableHead className="text-xs">Material</TableHead>
-                            <TableHead className="text-xs">Patrimônio</TableHead>
-                            <TableHead className="text-xs">Situação</TableHead>
-                            <TableHead className="text-xs">Quem</TableHead>
-                            <TableHead className="text-xs">Onde</TableHead>
-                            <TableHead className="text-xs">Data Saída</TableHead>
-                            <TableHead className="text-xs">Documento</TableHead>
-                          </TableRow>
-                        </TableHeader>
-                        <TableBody>
-                          {cautelasGrupo.map(({ model, e, ci }) => {
-                            const isServico = e.situacao === "cautela_servico";
-                            return (
-                              <TableRow key={e.id}>
-                                <TableCell className="text-xs">{model}</TableCell>
-                                <TableCell className="text-xs font-mono">{e.patrimonio ?? e.numero_serie ?? "—"}</TableCell>
-                                <TableCell className="text-xs">
-                                  <Badge className={`text-[10px] ${sitCorFora(e.situacao)} text-white`}>
-                                    {sitLabelFora(e.situacao)}
-                                  </Badge>
-                                </TableCell>
-                                <TableCell className="text-xs">
-                                  {isServico
-                                    ? "7º BIS — Serviço"
-                                    : ci
-                                    ? `${ci.posto ?? ""} ${ci.militar ?? ""}`.trim()
-                                    : (e.localizacao ?? "—")}
-                                </TableCell>
-                                <TableCell className="text-xs">
-                                  {isServico
-                                    ? "Cmdo Frt Roraima / 7º BIS"
-                                    : ci
-                                    ? (ci.companhia ?? ci.finalidade ?? "—")
-                                    : (e.localizacao ?? "—")}
-                                </TableCell>
-                                <TableCell className="text-xs">{ci ? fmtDate(ci.dataSaida) : "—"}</TableCell>
-                                <TableCell className="text-xs">
-                                  {isServico ? (
-                                    <span className="font-mono text-xs text-violet-700 font-semibold">
-                                      CAUTELA SERVIÇO 7º BIS
-                                    </span>
-                                  ) : ci ? (
-                                    <span className="font-mono text-xs text-muted-foreground">Cautela {ci.numero}</span>
-                                  ) : "—"}
-                                </TableCell>
-                              </TableRow>
-                            );
-                          })}
-                        </TableBody>
-                      </Table>
-                    </div>
-                  );
-                })()}
-              </CardContent>
-            )}
-          </Card>
-        );
-      })}
 
       {/* ── Modal FORA ─────────────────────────────────────────────────── */}
       <Dialog open={!!foraModal} onOpenChange={(o) => { if (!o) setForaModal(null); }}>

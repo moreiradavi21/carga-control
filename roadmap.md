@@ -2,3 +2,4 @@
 - [x] Permitir abrir a relação de materiais Baixados/Extraviados pelo número no Pronto da Reserva.
 - [x] Exibir no Pronto da Reserva somente materiais pertencentes às categorias cadastradas.
 - [x] Exibir o histórico detalhado dos Prontos da Reserva e permitir baixar cada registro.
+- [x] Pronto simplificado (Pelotão, PEF/DEF, Cautelado por companhia) com PDF horizontal compacto.
