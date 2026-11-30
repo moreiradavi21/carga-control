@@ -30,7 +30,7 @@ function PageError({ error, reset }: ErrorComponentProps) {
         <Button variant="ghost" onClick={() => window.location.reload()}>Recarregar</Button>
       </div>
       {import.meta.env.DEV && (
-        <pre className="text-xs text-destructive max-w-sm overflow-auto">{error.message}</pre>
+        <pre className="text-xs text-destructive max-w-sm overflow-auto">{error instanceof Error ? (error instanceof Error ? error.message : String(error)) : String(error)}</pre>
       )}
     </div>
   );
